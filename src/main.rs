@@ -26,9 +26,9 @@ use tokio_stream::{
 };
 use tower_http::compression::CompressionLayer;
 
-const TICK_RATE_HZ: u64 = 60;
-const DEGREES_PER_TICK: f64 = 2.5;
-const MOVE_PX_PER_TICK: f64 = 18.0;
+const TICK_RATE_HZ: u64 = 30;
+const DEGREES_PER_TICK: f64 = 5.0;
+const MOVE_PX_PER_TICK: f64 = 36.0;
 const VIRTUAL_WIDTH: f64 = 1280.0;
 const VIRTUAL_HEIGHT: f64 = 720.0;
 const BORDER_PX: f64 = 4.0;
@@ -110,7 +110,7 @@ async fn main() {
     });
     let held_keys = Arc::new(Mutex::new(HeldKeys::default()));
 
-    // Backend owns the authoritative square state and advances rotation + movement at 60 ticks/sec.
+    // Backend owns the authoritative square state and advances rotation + movement at 30 ticks/sec.
     let ticker_tx = state_tx.clone();
     let ticker_keys = Arc::clone(&held_keys);
     tokio::spawn(async move {
