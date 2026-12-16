@@ -27,7 +27,7 @@ use tokio_stream::{
 use tower_http::compression::CompressionLayer;
 
 const TICK_RATE_HZ: u64 = 60;
-const DEGREES_PER_TICK: u64 = 10;
+const DEGREES_PER_TICK: f64 = 2.5;
 const MOVE_PX_PER_TICK: f64 = 18.0;
 const VIRTUAL_WIDTH: f64 = 1280.0;
 const VIRTUAL_HEIGHT: f64 = 720.0;
@@ -38,7 +38,7 @@ const DATASTAR_CDN: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SquareState {
-    angle_deg: u64,
+    angle_deg: f64,
     x: f64,
     y: f64,
 }
@@ -48,7 +48,7 @@ impl SquareState {
     fn clamp_to_box(&mut self) {
         let inner_width = VIRTUAL_WIDTH - BORDER_PX * 2.0;
         let inner_height = VIRTUAL_HEIGHT - BORDER_PX * 2.0;
-        let rad = (self.angle_deg as f64).to_radians();
+        let rad = self.angle_deg.to_radians();
         let half_extent = (SQUARE_SIZE_PX * 0.5) * (rad.cos().abs() + rad.sin().abs());
         let max_x = (inner_width * 0.5 - half_extent).max(0.0);
         let max_y = (inner_height * 0.5 - half_extent).max(0.0);
@@ -104,7 +104,7 @@ struct AppState {
 #[tokio::main]
 async fn main() {
     let (state_tx, _) = watch::channel(SquareState {
-        angle_deg: 0,
+        angle_deg: 0.0,
         x: 0.0,
         y: 0.0,
     });
@@ -154,7 +154,7 @@ async fn main() {
 /// Renders the morphable 16:9 virtual stage container as a single-line HTML fragment for Datastar.
 fn render_stage(s: SquareState) -> String {
     format!(
-        r#"<main id="stage"><div id="square" style="transform: translate({:.2}px, {:.2}px) rotate({}deg);"></div></main>"#,
+        r#"<main id="stage"><div id="square" style="transform: translate({:.2}px, {:.2}px) rotate({:.2}deg);"></div></main>"#,
         s.x, s.y, s.angle_deg
     )
 }
