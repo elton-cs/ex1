@@ -5,24 +5,34 @@ use std::{
     time::Duration,
 };
 
+use async_compression::{Level, tokio::write::BrotliEncoder};
 use axum::{
     Router,
+    body::Body,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{
-        Html,
+        Html, IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
-use tokio::sync::watch;
-use tokio_stream::{Stream, StreamExt, wrappers::WatchStream};
+use bytes::Bytes;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, watch};
+use tokio_stream::{
+    StreamExt,
+    wrappers::{ReceiverStream, WatchStream},
+};
+use tower_http::compression::CompressionLayer;
 
 const TICK_RATE_HZ: u64 = 30;
 const DEGREES_PER_TICK: u64 = 10;
 const MOVE_PX_PER_TICK: f64 = 72.0;
+const VIRTUAL_WIDTH: f64 = 1280.0;
+const VIRTUAL_HEIGHT: f64 = 720.0;
+const BORDER_PX: f64 = 4.0;
 const SQUARE_SIZE_PX: f64 = 140.0;
-const BORDER_PX: u32 = 4;
 const DATASTAR_CDN: &str =
     "https://cdn.jsdelivr.net/gh/starfederation/datastar@v1.0.5/bundles/datastar.js";
 
@@ -33,28 +43,15 @@ struct SquareState {
     y: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Viewport {
-    width: f64,
-    height: f64,
-}
-
-impl Default for Viewport {
-    fn default() -> Self {
-        Self {
-            width: 800.0,
-            height: 600.0,
-        }
-    }
-}
-
 impl SquareState {
-    /// Clamps (x, y) so all four corners of the rotated square stay inside the box.
-    fn clamp_to_box(&mut self, viewport: Viewport) {
+    /// Clamps (x, y) so all four corners of the rotated square stay inside the 16:9 virtual box.
+    fn clamp_to_box(&mut self) {
+        let inner_width = VIRTUAL_WIDTH - BORDER_PX * 2.0;
+        let inner_height = VIRTUAL_HEIGHT - BORDER_PX * 2.0;
         let rad = (self.angle_deg as f64).to_radians();
         let half_extent = (SQUARE_SIZE_PX * 0.5) * (rad.cos().abs() + rad.sin().abs());
-        let max_x = (viewport.width * 0.5 - half_extent).max(0.0);
-        let max_y = (viewport.height * 0.5 - half_extent).max(0.0);
+        let max_x = (inner_width * 0.5 - half_extent).max(0.0);
+        let max_y = (inner_height * 0.5 - half_extent).max(0.0);
 
         self.x = self.x.clamp(-max_x, max_x);
         self.y = self.y.clamp(-max_y, max_y);
@@ -102,7 +99,6 @@ impl HeldKeys {
 struct AppState {
     state_tx: watch::Sender<SquareState>,
     held_keys: Arc<Mutex<HeldKeys>>,
-    viewport: Arc<Mutex<Viewport>>,
 }
 
 #[tokio::main]
@@ -113,12 +109,10 @@ async fn main() {
         y: 0.0,
     });
     let held_keys = Arc::new(Mutex::new(HeldKeys::default()));
-    let viewport = Arc::new(Mutex::new(Viewport::default()));
 
     // Backend owns the authoritative square state and advances rotation + movement at 30 ticks/sec.
     let ticker_tx = state_tx.clone();
     let ticker_keys = Arc::clone(&held_keys);
-    let ticker_viewport = Arc::clone(&viewport);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_micros(1_000_000 / TICK_RATE_HZ));
         loop {
@@ -127,13 +121,12 @@ async fn main() {
                 .lock()
                 .expect("held_keys mutex poisoned")
                 .direction();
-            let current_viewport = *ticker_viewport.lock().expect("viewport mutex poisoned");
 
             ticker_tx.send_modify(|s| {
                 s.angle_deg += DEGREES_PER_TICK;
                 s.x += dx * MOVE_PX_PER_TICK;
                 s.y += dy * MOVE_PX_PER_TICK;
-                s.clamp_to_box(current_viewport);
+                s.clamp_to_box();
             });
         }
     });
@@ -143,11 +136,10 @@ async fn main() {
         .route("/stream", get(stream))
         .route("/input/{key}/{action}", post(handle_key_input))
         .route("/input/clear", post(clear_inputs))
-        .route("/viewport/{width}/{height}", post(update_viewport))
+        .layer(CompressionLayer::new())
         .with_state(AppState {
             state_tx,
             held_keys,
-            viewport,
         });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 7001));
@@ -159,7 +151,7 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-/// Renders the morphable stage container as a single-line HTML fragment for Datastar.
+/// Renders the morphable 16:9 virtual stage container as a single-line HTML fragment for Datastar.
 fn render_stage(s: SquareState) -> String {
     format!(
         r#"<main id="stage"><div id="square" style="transform: translate({:.2}px, {:.2}px) rotate({}deg);"></div></main>"#,
@@ -185,18 +177,24 @@ async fn index(State(state): State<AppState>) -> Html<String> {
     }}
     html, body {{
       margin: 0;
-      height: 100%;
-      background: #0f172a;
+      width: 100vw;
+      height: 100vh;
+      background: #020617;
       overflow: hidden;
     }}
     #stage {{
-      width: 100vw;
-      height: 100vh;
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      width: {VIRTUAL_WIDTH}px;
+      height: {VIRTUAL_HEIGHT}px;
       border: {BORDER_PX}px solid #475569;
       background: #0b1120;
       display: grid;
       place-items: center;
       overflow: hidden;
+      transform: translate(-50%, -50%) scale(var(--scale, 1));
+      transform-origin: center;
     }}
     #square {{
       width: {SQUARE_SIZE_PX}px;
@@ -210,8 +208,8 @@ async fn index(State(state): State<AppState>) -> Html<String> {
   </style>
 </head>
 <body
-  data-init="@post('/viewport/' + document.getElementById('stage').clientWidth + '/' + document.getElementById('stage').clientHeight); @get('/stream')"
-  data-on:resize__window="@post('/viewport/' + document.getElementById('stage').clientWidth + '/' + document.getElementById('stage').clientHeight)"
+  data-init="document.documentElement.style.setProperty('--scale', Math.min(window.innerWidth / {VIRTUAL_WIDTH}, window.innerHeight / {VIRTUAL_HEIGHT})); @get('/stream')"
+  data-on:resize__window="document.documentElement.style.setProperty('--scale', Math.min(window.innerWidth / {VIRTUAL_WIDTH}, window.innerHeight / {VIRTUAL_HEIGHT}))"
   data-on:keydown__window="!evt.repeat && ['w','a','s','d'].includes(evt.key.toLowerCase()) && @post('/input/' + evt.key.toLowerCase() + '/down')"
   data-on:keyup__window="['w','a','s','d'].includes(evt.key.toLowerCase()) && @post('/input/' + evt.key.toLowerCase() + '/up')"
   data-on:blur__window="@post('/input/clear')"
@@ -221,23 +219,6 @@ async fn index(State(state): State<AppState>) -> Html<String> {
 </html>
 "#
     ))
-}
-
-async fn update_viewport(
-    Path((width, height)): Path<(f64, f64)>,
-    State(state): State<AppState>,
-) -> StatusCode {
-    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return StatusCode::BAD_REQUEST;
-    }
-
-    let new_viewport = Viewport { width, height };
-    *state.viewport.lock().expect("viewport mutex poisoned") = new_viewport;
-    state
-        .state_tx
-        .send_modify(|s| s.clamp_to_box(new_viewport));
-
-    StatusCode::NO_CONTENT
 }
 
 async fn handle_key_input(
@@ -272,16 +253,54 @@ async fn clear_inputs(State(state): State<AppState>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn stream(
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn stream(headers: HeaderMap, State(state): State<AppState>) -> Response {
+    let accepts_br = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|enc| enc.trim() == "br"));
+
+    if accepts_br {
+        let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
+        let mut watch_rx = WatchStream::new(state.state_tx.subscribe());
+
+        tokio::spawn(async move {
+            let mut encoder = BrotliEncoder::with_quality(Vec::new(), Level::Fastest);
+            while let Some(s) = watch_rx.next().await {
+                let frame = format!(
+                    "event: datastar-patch-elements\ndata: elements {}\n\n",
+                    render_stage(s)
+                );
+                if encoder.write_all(frame.as_bytes()).await.is_err()
+                    || encoder.flush().await.is_err()
+                {
+                    break;
+                }
+                let compressed = std::mem::take(encoder.get_mut());
+                if !compressed.is_empty() && tx.send(Ok(Bytes::from(compressed))).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::CONTENT_ENCODING, "br")
+            .header(header::VARY, "accept-encoding")
+            .body(Body::from_stream(ReceiverStream::new(rx)))
+            .expect("valid SSE response");
+    }
+
     let stream = WatchStream::new(state.state_tx.subscribe()).map(|s| {
         let html = render_stage(s);
         let event = Event::default()
             .event("datastar-patch-elements")
             .data(format!("elements {html}"));
-        Ok(event)
+        Ok::<_, Infallible>(event)
     });
 
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
