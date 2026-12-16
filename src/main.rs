@@ -28,7 +28,7 @@ use tower_http::compression::CompressionLayer;
 
 const TICK_RATE_HZ: u64 = 60;
 const DEGREES_PER_TICK: u64 = 10;
-const MOVE_PX_PER_TICK: f64 = 72.0;
+const MOVE_PX_PER_TICK: f64 = 18.0;
 const VIRTUAL_WIDTH: f64 = 1280.0;
 const VIRTUAL_HEIGHT: f64 = 720.0;
 const BORDER_PX: f64 = 4.0;
