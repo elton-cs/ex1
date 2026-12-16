@@ -424,6 +424,8 @@ async fn main() {
 
     let app = Router::new()
         .route("/", get(index))
+        .route("/style.css", get(serve_css))
+        .route("/game.js", get(serve_js))
         .route("/stream/{pid}", get(stream))
         .route("/input/{pid}/{key}/{action}", post(handle_key_input))
         .route("/input/{pid}/clear", post(clear_inputs))
@@ -445,76 +447,98 @@ async fn main() {
 }
 
 /// Renders the entire 16:9 game stage as a single-line HTML fragment for Datastar fat morph.
+/// HUD and overlays render as HTML, while entity nodes carry server state for Three.js.
 fn render_stage(g: &GameState) -> String {
     let mut out = String::with_capacity(4096);
-    out.push_str(r#"<main id="stage">"#);
+    out.push_str(&format!(
+        r#"<main id="stage" data-wave="{}" data-score="{}" data-gameover="{}">"#,
+        g.wave,
+        g.score,
+        if g.game_over { 1 } else { 0 }
+    ));
 
     // HUD
     let alive_players = g.players.iter().filter(|p| p.lives > 0).count();
     out.push_str(&format!(
-        r#"<header id="hud"><span>SCORE: {}</span><span>WAVE: {}</span><span>PLAYERS: {}/{} (ALIVE: {})</span><span class="hint">WASD/ARROWS: MOVE &bull; SPACE: SHOOT &bull; R: RESTART</span></header>"#,
+        r#"<header id="hud"><div class="hud-left"><div class="hud-stat"><span class="hud-label">SCORE</span><span id="hud-score" class="hud-value">{:06}</span></div><div class="hud-stat"><span class="hud-label">WAVE</span><span id="hud-wave" class="hud-value">{}</span></div><div class="hud-stat"><span class="hud-label">SQUAD</span><span class="hud-value">{}/{} <small>({} ALIVE)</small></span></div></div><span class="hint">WASD / ARROWS: MOVE &bull; SPACE: FIRE &bull; M: MUTE &bull; R: RESTART</span></header>"#,
         g.score, g.wave, g.players.len(), MAX_PLAYERS, alive_players
     ));
 
-    // Invaders
+    // Invaders (data nodes for Three.js)
     for inv in &g.invaders {
-        let row_class = match inv.row {
-            0 => "inv-top",
-            1 => "inv-mid",
-            _ => "inv-bot",
-        };
         out.push_str(&format!(
-            r#"<div id="{}" class="invader {}" style="transform: translate({:.1}px, {:.1}px);"></div>"#,
-            inv.id, row_class, inv.x, inv.y
+            r#"<div id="{}" class="entity" data-kind="invader" data-row="{}" data-x="{:.1}" data-y="{:.1}"></div>"#,
+            inv.id, inv.row, inv.x, inv.y
         ));
     }
 
-    // Bullets
+    // Bullets (data nodes for Three.js)
     for b in &g.bullets {
-        let cls = if b.from_player {
-            format!("bullet p-bullet p{}", b.owner_slot + 1)
-        } else {
-            "bullet e-bullet".to_string()
-        };
         out.push_str(&format!(
-            r#"<div id="b-{}" class="{}" style="transform: translate({:.1}px, {:.1}px);"></div>"#,
-            b.id, cls, b.x, b.y
+            r#"<div id="b-{}" class="entity" data-kind="bullet" data-player="{}" data-owner="{}" data-x="{:.1}" data-y="{:.1}"></div>"#,
+            b.id,
+            if b.from_player { 1 } else { 0 },
+            b.owner_slot,
+            b.x,
+            b.y
         ));
     }
 
-    // Players
+    // Players (data nodes for Three.js + small status pills in HUD)
+    out.push_str(r#"<div id="squad-bar">"#);
     for p in &g.players {
-        let dead_cls = if p.lives == 0 {
-            " dead"
-        } else if p.invuln > 0 && (p.invuln / 3) % 2 == 1 {
-            " blink"
-        } else {
-            ""
-        };
         out.push_str(&format!(
-            r#"<div id="player-{}" class="ship p{}{}" style="transform: translate({:.1}px, {:.1}px);"><span>P{} ({})</span></div>"#,
+            r#"<span class="pill p{}">P{}: {}</span>"#,
             p.slot + 1,
             p.slot + 1,
-            dead_cls,
+            if p.lives > 0 {
+                format!("{}&#9829;", p.lives)
+            } else {
+                "KO".to_string()
+            }
+        ));
+        out.push_str(&format!(
+            r#"<div id="player-{}" class="entity" data-kind="player" data-slot="{}" data-lives="{}" data-invuln="{}" data-cooldown="{}" data-x="{:.1}" data-y="{:.1}"></div>"#,
+            p.slot + 1,
+            p.slot,
+            p.lives,
+            p.invuln,
+            p.cooldown,
             p.x,
-            p.y,
-            p.slot + 1,
-            p.lives
+            p.y
         ));
     }
+    out.push_str("</div>");
 
     // Overlay for Game Over or Waiting for Players
     if g.game_over {
         out.push_str(&format!(
-            r#"<div id="overlay"><h1>GAME OVER</h1><p>FINAL SCORE: {} &bull; WAVE {}</p><button data-on:click="@post('/restart')">PLAY AGAIN (R)</button></div>"#,
+            r#"<div id="overlay" class="gameover-overlay"><div class="overlay-card"><h1>GAME OVER</h1><p class="overlay-sub">FINAL SCORE: <strong>{}</strong> &bull; WAVE <strong>{}</strong></p><button data-on:click="@post('/restart')">PLAY AGAIN (R)</button></div></div>"#,
             g.score, g.wave
         ));
     } else if g.players.is_empty() {
-        out.push_str(r#"<div id="overlay"><p>JOINING SQUADRON...</p></div>"#);
+        out.push_str(r#"<div id="overlay" class="joining-overlay"><div class="overlay-card"><div class="spinner"></div><p>JOINING SQUADRON...</p></div></div>"#);
     }
 
     out.push_str("</main>");
     out
+}
+
+async fn serve_css() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        include_str!("style.css"),
+    )
+}
+
+async fn serve_js() -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        include_str!("game.js"),
+    )
 }
 
 async fn index(State(state): State<AppState>) -> Html<String> {
@@ -530,140 +554,32 @@ async fn index(State(state): State<AppState>) -> Html<String> {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Co-op Space Invaders (Up to 4 Players) - Datastar + Axum</title>
+  <title>Co-op Space Invaders 3D - Datastar + Axum</title>
+  <link rel="stylesheet" href="/style.css" />
   <script type="module" src="{DATASTAR_CDN}"></script>
-  <style>
-    * {{ box-sizing: border-box; }}
-    html, body {{
-      margin: 0;
-      width: 100vw;
-      height: 100vh;
-      background: #020617;
-      overflow: hidden;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      color: #e2e8f0;
-    }}
-    #stage {{
-      position: fixed;
-      left: 50%;
-      top: 50%;
-      width: {VIRTUAL_WIDTH}px;
-      height: {VIRTUAL_HEIGHT}px;
-      border: {BORDER_PX}px solid #334155;
-      background: radial-gradient(circle at 50% 30%, #0f172a 0%, #020617 100%);
-      display: grid;
-      place-items: center;
-      overflow: hidden;
-      transform: translate(-50%, -50%) scale(var(--scale, 1));
-      transform-origin: center;
-    }}
-    #hud {{
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 44px;
-      padding: 0 20px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      background: rgba(15, 23, 42, 0.85);
-      border-bottom: 1px solid #1e293b;
-      font-size: 14px;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-      z-index: 10;
-    }}
-    #hud .hint {{
-      color: #94a3b8;
-      font-weight: 500;
-      font-size: 12px;
-    }}
-    .invader, .bullet, .ship {{
-      position: absolute;
-      transition: transform calc(1000ms / {TICK_RATE_HZ}) linear;
-      will-change: transform;
-    }}
-    .invader {{
-      width: {INVADER_WIDTH}px;
-      height: {INVADER_HEIGHT}px;
-      border-radius: 6px 6px 2px 2px;
-      box-shadow: 0 0 12px rgba(255, 255, 255, 0.15);
-    }}
-    .inv-top {{ background: #f43f5e; border-bottom: 4px solid #be123c; }}
-    .inv-mid {{ background: #a855f7; border-bottom: 4px solid #7e22ce; }}
-    .inv-bot {{ background: #f97316; border-bottom: 4px solid #c2410c; }}
-    .bullet {{
-      width: {BULLET_WIDTH}px;
-      height: {BULLET_HEIGHT}px;
-      border-radius: 4px;
-    }}
-    .e-bullet {{
-      background: #ef4444;
-      box-shadow: 0 0 10px #ef4444;
-    }}
-    .p-bullet.p1 {{ background: {p1}; box-shadow: 0 0 10px {p1}; }}
-    .p-bullet.p2 {{ background: {p2}; box-shadow: 0 0 10px {p2}; }}
-    .p-bullet.p3 {{ background: {p3}; box-shadow: 0 0 10px {p3}; }}
-    .p-bullet.p4 {{ background: {p4}; box-shadow: 0 0 10px {p4}; }}
-    .ship {{
-      width: {PLAYER_WIDTH}px;
-      height: {PLAYER_HEIGHT}px;
-      clip-path: polygon(50% 0%, 100% 100%, 75% 85%, 25% 85%, 0% 100%);
-      display: grid;
-      place-items: end center;
-    }}
-    .ship span {{
-      position: relative;
-      top: 20px;
-      font-size: 11px;
-      font-weight: 700;
-      white-space: nowrap;
-      text-shadow: 0 1px 3px #000;
-    }}
-    .ship.p1 {{ background: {p1}; color: {p1}; }}
-    .ship.p2 {{ background: {p2}; color: {p2}; }}
-    .ship.p3 {{ background: {p3}; color: {p3}; }}
-    .ship.p4 {{ background: {p4}; color: {p4}; }}
-    .ship.blink {{ opacity: 0.35; }}
-    .ship.dead {{ opacity: 0.15; filter: grayscale(1); }}
-    #overlay {{
-      position: absolute;
-      inset: 0;
-      display: grid;
-      place-content: center;
-      text-align: center;
-      gap: 12px;
-      background: rgba(2, 6, 23, 0.72);
-      z-index: 20;
-    }}
-    #overlay h1 {{
-      margin: 0;
-      font-size: 48px;
-      color: #f43f5e;
-      letter-spacing: 0.12em;
-    }}
-    #overlay button {{
-      justify-self: center;
-      padding: 12px 24px;
-      font: inherit;
-      font-weight: 700;
-      background: #38bdf8;
-      color: #020617;
-      border: none;
-      border-radius: 6px;
-      cursor: pointer;
-    }}
-  </style>
 </head>
 <body
+  style="--vw: {VIRTUAL_WIDTH}px; --vh: {VIRTUAL_HEIGHT}px; --border: {BORDER_PX}px; --p1: {p1}; --p2: {p2}; --p3: {p3}; --p4: {p4};"
   data-init="document.documentElement.style.setProperty('--scale', Math.min(window.innerWidth / {VIRTUAL_WIDTH}, window.innerHeight / {VIRTUAL_HEIGHT})); @get('/stream/{pid}')"
   data-on:resize__window="document.documentElement.style.setProperty('--scale', Math.min(window.innerWidth / {VIRTUAL_WIDTH}, window.innerHeight / {VIRTUAL_HEIGHT}))"
-  data-on:keydown__window="!evt.repeat && ((k) => k === 'r' ? @post('/restart') : ['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright',' '].includes(k) && (evt.preventDefault(), @post('/input/{pid}/' + (k === ' ' ? 'space' : k) + '/down')))(evt.key.toLowerCase())"
+  data-on:keydown__window="!evt.repeat && ((k) => k === 'r' ? @post('/restart') : k === 'm' ? window.__toggleMute?.() : ['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright',' '].includes(k) && (evt.preventDefault(), @post('/input/{pid}/' + (k === ' ' ? 'space' : k) + '/down')))(evt.key.toLowerCase())"
   data-on:keyup__window="((k) => ['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright',' '].includes(k) && @post('/input/{pid}/' + (k === ' ' ? 'space' : k) + '/up'))(evt.key.toLowerCase())"
   data-on:blur__window="@post('/input/{pid}/clear')"
 >
-  {stage}
+  <div id="viewport" data-vw="{VIRTUAL_WIDTH}" data-vh="{VIRTUAL_HEIGHT}">
+    <canvas id="game-canvas" width="{VIRTUAL_WIDTH}" height="{VIRTUAL_HEIGHT}"></canvas>
+    {stage}
+    <div id="fx-layer">
+      <div id="damage-vignette"></div>
+      <div id="wave-banner" aria-hidden="true">
+        <span class="wb-kicker">SECTOR ALERT</span>
+        <span class="wb-title">WAVE 1</span>
+      </div>
+      <div id="popups"></div>
+    </div>
+    <button id="mute-btn" type="button" title="Toggle Sound (M)" aria-label="Toggle Sound">SFX ON</button>
+  </div>
+  <script type="module" src="/game.js"></script>
 </body>
 </html>
 "#,
